@@ -1,0 +1,19 @@
+[package]
+name = "picoview-app"
+version = "0.1.0"
+description = "A fast, lightweight cross-platform photo viewer inspired by Google Picasa, built with GPUI"
+edition = "2021"
+authors = ["PicoView Team"]
+license = "Apache-2.0"
+
+[[bin]]
+name = "picoview"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+image = "0.25.1"
+picoview-core = { path = "../picoview-core" }
+smallvec = "1.16"
+trash = "5.2"

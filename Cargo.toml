@@ -2,7 +2,7 @@
 resolver = "2"
 members = [
     "crates/picoview-core",
-    "src-tauri",
+    "crates/picoview-app",
 ]
 
 [profile.dev]

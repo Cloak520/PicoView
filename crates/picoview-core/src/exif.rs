@@ -22,13 +22,13 @@ impl ExifParser {
         let mut data = ExifData::default();
 
         if let Some(field) = exif.get_field(Tag::Make, In::PRIMARY) {
-            data.camera_make = Some(field.display_value().to_string().replace('"', ""));
+            data.camera_make = Some(field.display_value().to_string().replace('"', "").trim().to_string());
         }
         if let Some(field) = exif.get_field(Tag::Model, In::PRIMARY) {
-            data.camera_model = Some(field.display_value().to_string().replace('"', ""));
+            data.camera_model = Some(field.display_value().to_string().replace('"', "").trim().to_string());
         }
         if let Some(field) = exif.get_field(Tag::LensModel, In::PRIMARY) {
-            data.lens_model = Some(field.display_value().to_string().replace('"', ""));
+            data.lens_model = Some(field.display_value().to_string().replace('"', "").trim().to_string());
         }
         if let Some(field) = exif.get_field(Tag::FNumber, In::PRIMARY) {
             data.f_number = Some(format!("f/{}", field.display_value()));
@@ -47,7 +47,14 @@ impl ExifParser {
             data.focal_length = Some(format!("{}mm", field.display_value()));
         }
         if let Some(field) = exif.get_field(Tag::DateTimeOriginal, In::PRIMARY) {
-            data.date_time_original = Some(field.display_value().to_string().replace('"', ""));
+            data.date_time_original = Some(field.display_value().to_string().replace('"', "").trim().to_string());
+        }
+        if let Some(field) = exif.get_field(Tag::Orientation, In::PRIMARY) {
+            if let Value::Short(ref v) = field.value {
+                if let Some(&orientation) = v.first() {
+                    data.orientation = Some(orientation as u32);
+                }
+            }
         }
 
         Ok(data)
