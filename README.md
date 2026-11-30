@@ -100,13 +100,18 @@ cargo run -p picoview-app
 cargo run -p picoview-app -- /path/to/your/photo.jpg
 ```
 
-### 2. 运行单元测试与构建 Release
+### 2. 运行单元测试与构建 Release / macOS 安装包
 ```bash
 cargo test --workspace
 cargo build --release -p picoview-app
+
+# macOS 打包 PicoView.app 与 .dmg 安装镜像（含图标与图片文件关联）
+bash scripts/package-macos.sh
 ```
 
-输出二进制位于 `target/release/picoview`（Windows 下为 `target/release/picoview.exe`）。
+输出产物：
+- **二进制**：`target/release/picoview`（Windows 下为 `target/release/picoview.exe`）
+- **macOS 安装包**：`target/release/bundle/PicoView.app` 与 `target/release/bundle/PicoView_<version>_<arch>.dmg`
 
 ---
 
