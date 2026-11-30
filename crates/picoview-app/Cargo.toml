@@ -1,6 +1,6 @@
 [package]
 name = "picoview-app"
-version = "0.1.0"
+version = "0.2.0"
 description = "A fast, lightweight cross-platform photo viewer inspired by Google Picasa, built with GPUI"
 edition = "2021"
 authors = ["PicoView Team"]
