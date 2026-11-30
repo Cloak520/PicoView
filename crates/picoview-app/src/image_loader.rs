@@ -48,6 +48,16 @@ impl LoadedPhoto {
             (self.original_width, self.original_height)
         }
     }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn all_render_images(&self) -> Vec<Arc<RenderImage>> {
+        let mut imgs = Vec::with_capacity(5);
+        imgs.push(self.ambient_bg.clone());
+        for rot in self.rotations.iter().flatten() {
+            imgs.push(rot.clone());
+        }
+        imgs
+    }
 }
 
 /// Decodes an image file into BGRA RenderImage + small blurred ambient backdrop.

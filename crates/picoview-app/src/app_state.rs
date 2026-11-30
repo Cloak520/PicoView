@@ -54,6 +54,7 @@ pub struct PicoViewApp {
     pub current_photo: PhotoLoadState,
     pub last_ambient_bg: Option<Arc<RenderImage>>,
     pub thumbnails: HashMap<String, ThumbnailState>,
+    thumbnail_order: VecDeque<String>,
 
     photo_cache: HashMap<String, LoadedPhoto>,
     photo_cache_order: VecDeque<String>,
@@ -71,7 +72,12 @@ pub struct PicoViewApp {
     is_deleting: bool,
 }
 
+#[cfg(target_os = "windows")]
+const MAX_PHOTO_CACHE: usize = 2;
+#[cfg(not(target_os = "windows"))]
 const MAX_PHOTO_CACHE: usize = 3;
+
+const MAX_THUMBNAILS: usize = 64;
 
 impl Focusable for PicoViewApp {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
@@ -101,6 +107,7 @@ impl PicoViewApp {
             current_photo: PhotoLoadState::Idle,
             last_ambient_bg: None,
             thumbnails: HashMap::new(),
+            thumbnail_order: VecDeque::new(),
             photo_cache: HashMap::new(),
             photo_cache_order: VecDeque::new(),
             prefetch_in_flight: HashSet::new(),
@@ -201,7 +208,7 @@ impl PicoViewApp {
                             app.reset_viewport(true);
                             app.exif_data = None;
                             app.last_ambient_bg = Some(photo.ambient_bg.clone());
-                            app.insert_photo_cache(path, photo.clone());
+                            app.insert_photo_cache(path, photo.clone(), cx);
                             app.current_photo = PhotoLoadState::Ready(photo);
 
                             RecentsStore::add_entry(
@@ -263,7 +270,71 @@ impl PicoViewApp {
         cx.notify();
     }
 
-    fn insert_photo_cache(&mut self, path: String, photo: LoadedPhoto) {
+    #[cfg(not(target_os = "macos"))]
+    fn schedule_drop_images(&self, images: Vec<Arc<RenderImage>>, cx: &mut Context<Self>) {
+        if images.is_empty() {
+            return;
+        }
+        cx.spawn(async move |_this, cx| {
+            let _ = cx.update(|cx| {
+                for img in images {
+                    cx.drop_image(img, None);
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn schedule_drop_images(&self, _images: Vec<Arc<RenderImage>>, _cx: &mut Context<Self>) {}
+
+    fn evict_photo_cache_entry(&mut self, evicted_path: &str, cx: &mut Context<Self>) {
+        if let Some(evicted) = self.photo_cache.remove(evicted_path) {
+            #[cfg(not(target_os = "macos"))]
+            {
+                let keep_ambient = self.last_ambient_bg.as_ref().map(|bg| bg.id);
+                let current_ids: HashSet<_> = match &self.current_photo {
+                    PhotoLoadState::Ready(cur) => {
+                        cur.all_render_images().into_iter().map(|i| i.id).collect()
+                    }
+                    _ => HashSet::new(),
+                };
+                let to_drop: Vec<Arc<RenderImage>> = evicted
+                    .all_render_images()
+                    .into_iter()
+                    .filter(|img| Some(img.id) != keep_ambient && !current_ids.contains(&img.id))
+                    .collect();
+                self.schedule_drop_images(to_drop, cx);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = (evicted, cx);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn drop_replaced_current_photo(&self, prev: PhotoLoadState, cx: &mut Context<Self>) {
+        if let PhotoLoadState::Ready(photo) = prev {
+            let keep_ambient = self.last_ambient_bg.as_ref().map(|bg| bg.id);
+            let cached_ids: HashSet<_> = self
+                .photo_cache
+                .values()
+                .flat_map(|p| p.all_render_images().into_iter().map(|i| i.id))
+                .collect();
+            let to_drop: Vec<Arc<RenderImage>> = photo
+                .all_render_images()
+                .into_iter()
+                .filter(|img| Some(img.id) != keep_ambient && !cached_ids.contains(&img.id))
+                .collect();
+            self.schedule_drop_images(to_drop, cx);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn drop_replaced_current_photo(&self, _prev: PhotoLoadState, _cx: &mut Context<Self>) {}
+
+    fn insert_photo_cache(&mut self, path: String, photo: LoadedPhoto, cx: &mut Context<Self>) {
         if self.photo_cache.contains_key(&path) {
             self.photo_cache.insert(path.clone(), photo);
             self.photo_cache_order.retain(|p| p != &path);
@@ -273,7 +344,7 @@ impl PicoViewApp {
 
         while self.photo_cache_order.len() >= MAX_PHOTO_CACHE {
             if let Some(evicted_path) = self.photo_cache_order.pop_front() {
-                self.photo_cache.remove(&evicted_path);
+                self.evict_photo_cache_entry(&evicted_path, cx);
             }
         }
 
@@ -282,50 +353,64 @@ impl PicoViewApp {
     }
 
     fn schedule_prefetch_neighbors(&mut self, cx: &mut Context<Self>) {
-        let task = cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(120))
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                app.prefetch_neighbors(cx);
-            });
-        });
-        self.prefetch_task = Some(task);
-    }
-
-    fn prefetch_neighbors(&mut self, cx: &mut Context<Self>) {
         let mut neighbors = Vec::new();
         if self.active_index + 1 < self.photo_list.len() {
             neighbors.push(self.photo_list[self.active_index + 1].path.clone());
         }
+        #[cfg(not(target_os = "windows"))]
         if let Some(prev_idx) = self.active_index.checked_sub(1) {
             if let Some(item) = self.photo_list.get(prev_idx) {
                 neighbors.push(item.path.clone());
             }
         }
+        let to_prefetch: Vec<String> = neighbors
+            .into_iter()
+            .filter(|p| !self.photo_cache.contains_key(p) && !self.prefetch_in_flight.contains(p))
+            .collect();
 
-        for path in neighbors {
-            if self.photo_cache.contains_key(&path) || self.prefetch_in_flight.contains(&path) {
-                continue;
-            }
-            self.prefetch_in_flight.insert(path.clone());
-            let path_buf = PathBuf::from(&path);
-            cx.spawn(async move |this, cx| {
+        if to_prefetch.is_empty() {
+            self.prefetch_task = None;
+            return;
+        }
+
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+
+            // Decode neighbors sequentially (one at a time) to avoid parallel full-image RAM spikes
+            for path in to_prefetch {
+                let should_skip = this
+                    .update(cx, |app, _| {
+                        if app.photo_cache.contains_key(&path)
+                            || app.prefetch_in_flight.contains(&path)
+                        {
+                            true
+                        } else {
+                            app.prefetch_in_flight.insert(path.clone());
+                            false
+                        }
+                    })
+                    .unwrap_or(true);
+                if should_skip {
+                    continue;
+                }
+
+                let path_buf = PathBuf::from(&path);
                 let decoded = cx
                     .background_executor()
                     .spawn(async move { decode_photo(&path_buf, Some(DEFAULT_DISPLAY_MAX_DIM)) })
                     .await;
 
-                this.update(cx, |app, _cx| {
+                let _ = this.update(cx, |app, cx| {
                     app.prefetch_in_flight.remove(&path);
                     if let Ok(photo) = decoded {
-                        app.insert_photo_cache(path, photo);
+                        app.insert_photo_cache(path, photo, cx);
                     }
-                })
-                .ok();
-            })
-            .detach();
-        }
+                });
+            }
+        });
+        self.prefetch_task = Some(task);
     }
 
     fn load_current_photo_with_delay(
@@ -342,13 +427,15 @@ impl PicoViewApp {
                 item.height = cached.original_height;
             }
             self.last_ambient_bg = Some(cached.ambient_bg.clone());
-            self.current_photo = PhotoLoadState::Ready(cached);
+            let prev = std::mem::replace(&mut self.current_photo, PhotoLoadState::Ready(cached));
+            self.drop_replaced_current_photo(prev, cx);
             self.photo_task = None;
             self.schedule_prefetch_neighbors(cx);
             return;
         }
 
-        self.current_photo = PhotoLoadState::Loading;
+        let prev = std::mem::replace(&mut self.current_photo, PhotoLoadState::Loading);
+        self.drop_replaced_current_photo(prev, cx);
         let path_buf = PathBuf::from(&path);
         let task = cx.spawn(async move |this, cx| {
             if !delay.is_zero() {
@@ -370,8 +457,12 @@ impl PicoViewApp {
                             item.height = photo.original_height;
                         }
                         app.last_ambient_bg = Some(photo.ambient_bg.clone());
-                        app.insert_photo_cache(path, photo.clone());
-                        app.current_photo = PhotoLoadState::Ready(photo);
+                        app.insert_photo_cache(path, photo.clone(), cx);
+                        let prev = std::mem::replace(
+                            &mut app.current_photo,
+                            PhotoLoadState::Ready(photo),
+                        );
+                        app.drop_replaced_current_photo(prev, cx);
                         app.schedule_prefetch_neighbors(cx);
                     }
                     Err(err) => {
@@ -412,8 +503,12 @@ impl PicoViewApp {
                     return;
                 }
                 if let Ok(full_photo) = decoded {
-                    app.insert_photo_cache(path, full_photo.clone());
-                    app.current_photo = PhotoLoadState::Ready(full_photo);
+                    app.insert_photo_cache(path, full_photo.clone(), cx);
+                    let prev = std::mem::replace(
+                        &mut app.current_photo,
+                        PhotoLoadState::Ready(full_photo),
+                    );
+                    app.drop_replaced_current_photo(prev, cx);
                     cx.notify();
                 }
             })
@@ -447,6 +542,18 @@ impl PicoViewApp {
         }
         self.thumbnails
             .insert(path.to_string(), ThumbnailState::Loading);
+        self.thumbnail_order.push_back(path.to_string());
+
+        while self.thumbnail_order.len() > MAX_THUMBNAILS {
+            if let Some(old_path) = self.thumbnail_order.pop_front() {
+                if self.recents.iter().take(6).any(|r| r.path == old_path) {
+                    continue;
+                }
+                if let Some(ThumbnailState::Ready(img)) = self.thumbnails.remove(&old_path) {
+                    self.schedule_drop_images(vec![img], cx);
+                }
+            }
+        }
 
         let path_str = path.to_string();
         let path_buf = PathBuf::from(path);
@@ -709,15 +816,46 @@ impl PicoViewApp {
             self.full_res_task = None;
             self.photo_list.clear();
             self.active_index = 0;
-            self.current_photo = PhotoLoadState::Idle;
-            self.last_ambient_bg = None;
-            self.photo_cache.clear();
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut to_drop = Vec::new();
+                if let PhotoLoadState::Ready(photo) =
+                    std::mem::replace(&mut self.current_photo, PhotoLoadState::Idle)
+                {
+                    to_drop.extend(photo.all_render_images());
+                }
+                if let Some(bg) = self.last_ambient_bg.take() {
+                    to_drop.push(bg);
+                }
+                for (_, photo) in self.photo_cache.drain() {
+                    to_drop.extend(photo.all_render_images());
+                }
+                self.schedule_drop_images(to_drop, cx);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                self.current_photo = PhotoLoadState::Idle;
+                self.last_ambient_bg = None;
+                self.photo_cache.clear();
+            }
             self.photo_cache_order.clear();
             self.prefetch_in_flight.clear();
 
             let recent_paths: HashSet<String> =
                 self.recents.iter().take(6).map(|r| r.path.clone()).collect();
-            self.thumbnails.retain(|path, _| recent_paths.contains(path));
+            let old_thumbs: Vec<(String, ThumbnailState)> = self.thumbnails.drain().collect();
+            self.thumbnail_order.clear();
+            let mut thumb_drops = Vec::new();
+            for (path, state) in old_thumbs {
+                if recent_paths.contains(&path) {
+                    self.thumbnail_order.push_back(path.clone());
+                    self.thumbnails.insert(path, state);
+                } else if let ThumbnailState::Ready(img) = state {
+                    thumb_drops.push(img);
+                }
+            }
+            self.schedule_drop_images(thumb_drops, cx);
 
             self.exif_data = None;
             self.show_exif = false;

@@ -104,7 +104,11 @@ fn main() {
                     is_movable: false,
                     is_resizable: false,
                     is_minimizable: false,
-                    window_background: WindowBackgroundAppearance::Blurred,
+                    window_background: if cfg!(target_os = "macos") {
+                        WindowBackgroundAppearance::Blurred
+                    } else {
+                        WindowBackgroundAppearance::Transparent
+                    },
                     window_decorations: Some(WindowDecorations::Client),
                     app_id: Some("com.picoview.desktop".to_string()),
                     ..Default::default()
